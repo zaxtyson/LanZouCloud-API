@@ -25,7 +25,7 @@ console.setFormatter(formatter)
 logger.addHandler(console)
 
 headers = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/75.0.3770.100 Safari/537.36',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
     # 'Referer': 'https://pan.lanzous.com',  # 可以没有
     'Accept-Language': 'zh-CN,zh;q=0.9',
 }
@@ -55,8 +55,10 @@ def time_format(time_str: str) -> str:
     elif '前天' in time_str:
         return (datetime.today() - timedelta(days=2)).strftime('%Y-%m-%d')
     elif '天前' in time_str:
-        days = time_str.replace(' 天前', '')
-        return (datetime.today() - timedelta(days=int(days))).strftime('%Y-%m-%d')
+        days = re.search(r'(\d+)', time_str)
+        if days:
+            return (datetime.today() - timedelta(days=int(days.group(1)))).strftime('%Y-%m-%d')
+        return datetime.today().strftime('%Y-%m-%d')
     else:
         return time_str
 

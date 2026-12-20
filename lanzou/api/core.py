@@ -2,15 +2,19 @@
 蓝奏网盘 API，封装了对蓝奏云的各种操作，解除了上传格式、大小限制
 """
 
+import mimetypes
 import os
 import pickle
 import re
 import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+from email.utils import formatdate
+from html import unescape
 from random import shuffle, uniform
 from time import sleep
 from typing import List
+from urllib.parse import urljoin, urlparse
 
 import requests
 from requests_toolbelt import MultipartEncoder, MultipartEncoderMonitor
@@ -49,9 +53,10 @@ class LanZouCloud(object):
         self._doupload_url = 'https://pc.woozooo.com/doupload.php'
         self._account_url = 'https://pc.woozooo.com/account.php'
         self._mydisk_url = 'https://pc.woozooo.com/mydisk.php'
+        self._upload_url = 'https://pc.woozooo.com/html5up.php'
         self._cookies = None
         self._headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/75.0.3770.100 Safari/537.36',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
             'Referer': 'https://pc.woozooo.com/mydisk.php',
             'Accept-Language': 'zh-CN,zh;q=0.9',  # 提取直连必需设置这个，否则拿不到数据
         }
@@ -144,12 +149,19 @@ class LanZouCloud(object):
 
     def login_by_cookie(self, cookie: dict) -> int:
         """通过cookie登录"""
-        self._uid = cookie['ylogin'] # 将cookie的uid保存下来用于上传函数
-        self._session.cookies.update(cookie)
-        html = self._get(self._account_url)
-        if not html:
+        if not isinstance(cookie, dict) or not cookie.get('ylogin') or not cookie.get('phpdisk_info'):
+            return LanZouCloud.FAILED
+        self._uid = str(cookie['ylogin'])  # 将cookie的uid保存下来用于上传函数
+        self._session.cookies.update({k: str(v) for k, v in cookie.items()})
+        # account.php 现在无论是否登录都会跳到登录页，改用一个需要登录态的接口校验
+        result = self._post(self._doupload_url, {'task': 5, 'folder_id': -1, 'pg': 1})
+        if not result:
             return LanZouCloud.NETWORK_ERROR
-        return LanZouCloud.FAILED if '网盘用户登录' in html.text else LanZouCloud.SUCCESS
+        try:
+            data = result.json()
+        except ValueError:
+            return LanZouCloud.FAILED
+        return LanZouCloud.SUCCESS if isinstance(data, dict) and str(data.get('zt')) == '1' else LanZouCloud.FAILED
 
     def logout(self) -> int:
         """注销"""
@@ -439,6 +451,95 @@ class LanZouCloud(object):
                 path_list.append(FolderId(id=int(folder['folderid']), name=folder['name']))
         return path_list
 
+    def _request(self, url, method='get', referer=None, **kwargs):
+        """直接请求指定 URL（用于新版分享页与下载节点）"""
+        headers = self._headers.copy()
+        if referer:
+            headers['Referer'] = referer
+        kwargs['headers'] = headers
+        kwargs.setdefault('timeout', self._timeout)
+        try:
+            if method == 'post':
+                return self._session.post(url, verify=False, **kwargs)
+            return self._session.get(url, verify=False, **kwargs)
+        except requests.RequestException as e:
+            logger.debug(f'Request {method} {url} failed: {e}')
+            return None
+
+    @staticmethod
+    def _safe_name(name: str) -> str:
+        """去掉路径分隔符，避免远端文件名造成路径穿越"""
+        name = (name or '').replace('\x00', '').replace('\\', '/')
+        name = os.path.basename(name).strip()
+        if name in ('', '.', '..'):
+            return 'download'
+        return name
+
+    @staticmethod
+    def _parse_share_meta(html: str):
+        """从分享页提取文件名、大小、时间、描述"""
+        name = (
+            re.search(r'<title>(.+?) - 蓝奏云</title>', html)
+            or re.search(r'<div class="filethetext".+?>([^<>]+?)</div>', html)
+            or re.search(r'<div style="font-size.+?>([^<>].+?)</div>', html)
+            or re.search(r"var filename = '(.+?)';", html)
+            or re.search(r'id="filenajax">(.+?)</div>', html)
+            or re.search(r'<div class="filename">[^<]*<[^>]*>\s*([^<]+?)\s*<', html)
+        )
+        name = unescape(name.group(1).replace('*', '_').strip()) if name else ''
+        time_match = re.search(
+            r'(\d+\s?[秒天分小][钟时]?前|[昨前]天\s?[\d:]+?|\d+\s?天前|\d{4}-\d\d-\d\d)', html
+        )
+        f_time = time_format(time_match.group(1)) if time_match else time_format('0 小时前')
+        size_match = re.search(r'(?:文件大小|大小)[：:]\s*(\d[\d.,]*\s?[BKMG]?B?)', html)
+        f_size = size_match.group(1).replace(',', '') if size_match else '0 M'
+        desc_match = re.search(r'文件描述[：:]?\s*(?:<br\s*/?>\s*)?(.*?)</td>', html, re.S)
+        if not desc_match:
+            desc_match = re.search(r'class="n_box_des"[^>]*>(.*?)</div>', html, re.S)
+        f_desc = unescape(re.sub(r'<[^>]+>', '', desc_match.group(1)).strip()) if desc_match else ''
+        return name or '未匹配到文件名', f_size, f_time, f_desc
+
+    def _resolve_download_node(self, link_info: dict, down_param: str, referer: str = None):
+        """过掉下载节点页的 JS 挑战，返回 (direct_url, error_code)"""
+        dom = link_info.get('dom')
+        link_url = link_info.get('url')
+        if not isinstance(dom, str) or not isinstance(link_url, str) or not dom.strip():
+            return '', LanZouCloud.FAILED
+        dom = dom.rstrip('/')
+        fake_url = f"{dom}/file/{link_url}{down_param}"
+        host = urlparse(fake_url).hostname or ''
+        last_code = LanZouCloud.NETWORK_ERROR
+        for attempt in range(4):
+            page = self._request(fake_url, referer=referer, allow_redirects=False)
+            if page is None:
+                last_code = LanZouCloud.NETWORK_ERROR
+                if attempt < 3:
+                    sleep(0.8 * (attempt + 1))
+                    continue
+                return '', last_code
+            location = page.headers.get('Location')
+            if location and page.status_code in (301, 302, 303, 307, 308):
+                direct_url = urljoin(fake_url, location)
+                if urlparse(direct_url).scheme in ('http', 'https'):
+                    return direct_url, LanZouCloud.SUCCESS
+                return '', LanZouCloud.CAPTCHA_ERROR
+            html = page.text or ''
+            if 'arg1=' in html or 'acw_sc__v2' in html:
+                acw = calc_acw_sc__v2(html)
+                self._session.cookies.set('acw_sc__v2', acw, domain=host, path='/')
+                logger.debug(f'Set acw_sc__v2 cookie for {host}')
+                last_code = LanZouCloud.CAPTCHA_ERROR
+                continue
+            if page.status_code >= 500:
+                last_code = LanZouCloud.NETWORK_ERROR
+                if attempt < 3:
+                    sleep(0.8 * (attempt + 1))
+                    continue
+                return '', last_code
+            logger.debug(f'Unexpected download node response: {page.status_code} {html[:200]}')
+            return '', LanZouCloud.CAPTCHA_ERROR
+        return '', last_code
+
     def get_file_info_by_url(self, share_url, pwd='') -> FileDetail:
         """获取文件各种信息(包括下载直链)
         :param share_url: 文件分享链接
@@ -447,126 +548,137 @@ class LanZouCloud(object):
         if not is_file_url(share_url):  # 非文件链接返回错误
             return FileDetail(LanZouCloud.URL_INVALID, pwd=pwd, url=share_url)
 
-        first_page = self._get(share_url)  # 文件分享页面(第一页)
-        if not first_page:
+        page = self._request(share_url)
+        if page is None:
             return FileDetail(LanZouCloud.NETWORK_ERROR, pwd=pwd, url=share_url)
-
-        if "acw_sc__v2" in first_page.text:
-            # 在页面被过多访问或其他情况下，有时候会先返回一个加密的页面，其执行计算出一个acw_sc__v2后放入页面后再重新访问页面才能获得正常页面
-            # 若该页面进行了js加密，则进行解密，计算acw_sc__v2，并加入cookie
-            acw_sc__v2 = calc_acw_sc__v2(first_page.text)
-            self._session.cookies.set("acw_sc__v2", acw_sc__v2)
-            logger.debug(f"Set Cookie: acw_sc__v2={acw_sc__v2}")
-            first_page = self._get(share_url)  # 文件分享页面(第一页)
-            if not first_page:
+        if 'acw_sc__v2' in page.text or 'arg1=' in page.text:
+            host = urlparse(share_url).hostname or ''
+            self._session.cookies.set('acw_sc__v2', calc_acw_sc__v2(page.text), domain=host, path='/')
+            page = self._request(share_url)
+            if page is None:
                 return FileDetail(LanZouCloud.NETWORK_ERROR, pwd=pwd, url=share_url)
 
-        first_page = remove_notes(first_page.text)  # 去除网页里的注释
-        if '文件取消' in first_page or '文件不存在' in first_page:
+        html = remove_notes(page.text)
+        if '文件取消' in html or '文件不存在' in html:
             return FileDetail(LanZouCloud.FILE_CANCELLED, pwd=pwd, url=share_url)
 
-        # 这里获取下载直链 304 重定向前的链接
         try:
-            if 'id="pwdload"' in first_page or 'id="passwddiv"' in first_page:  # 文件设置了提取码时
-                if len(pwd) == 0:
-                    return FileDetail(LanZouCloud.LACK_PASSWORD, pwd=pwd, url=share_url)  # 没给提取码直接退出
-                # data : 'action=downprocess&sign=AGZRbwEwU2IEDQU6BDRUaFc8DzxfMlRjCjTPlVkWzFSYFY7ATpWYw_c_c&p='+pwd,
-                sign = re.search(r"sign=(\w+?)&", first_page).group(1)
-                post_data = {'action': 'downprocess', 'sign': sign, 'p': pwd}
-                link_info = self._post(self._host_url + '/ajaxm.php', post_data)  # 保存了重定向前的链接信息和文件名
-                second_page = self._get(share_url)  # 再次请求文件分享页面，可以看见文件名，时间，大小等信息(第二页)
-                if not link_info or not second_page.text:
+            f_name, f_size, f_time, f_desc = self._parse_share_meta(html)
+        except (ValueError, TypeError, IndexError) as e:
+            logger.error(f'parse share meta failed: {e}')
+            return FileDetail(LanZouCloud.FAILED, pwd=pwd, url=share_url)
+        down_param = '&toolsdown'
+        referer = share_url
+        fn_referer = share_url
+        link_info = None
+
+        try:
+            is_pwd_page = ('id="passwddiv"' in html) or ('id="pwdload"' in html) or ('class="passwddiv-btn' in html)
+            if is_pwd_page:  # 文件设置了提取码
+                if not pwd:
+                    return FileDetail(LanZouCloud.LACK_PASSWORD, pwd=pwd, url=share_url)
+                fid_match = re.search(r'ajaxfiles?\.php\?file=(\d+)', html) or re.search(r'\bfile=(\d+)', html)
+                # 页面里先有 var isngis = ''; 后面才赋真值，取最后一个非空赋值
+                sign_values = re.findall(r"var\s+(?:isngis|sign)\s*=\s*'([^']+)'", html)
+                if sign_values:
+                    sign = sign_values[-1]
+                else:
+                    legacy_sign = re.search(r'sign=(\w+?)&', html)
+                    sign = legacy_sign.group(1) if legacy_sign else ''
+                kd_match = re.search(r'var\s+kdns\s*=\s*(\d+)', html)
+                if not fid_match or not sign:
+                    return FileDetail(LanZouCloud.FAILED, name=f_name, size=f_size, time=f_time, desc=f_desc,
+                                      pwd=pwd, url=share_url)
+                fid = fid_match.group(1)
+                kd = kd_match.group(1) if kd_match else '1'
+                api = f'https://apifile2.woozooo.com/ajaxfile.php?file={fid}'
+                resp = self._request(
+                    api, method='post', referer=referer,
+                    data={'action': 'downprocess', 'sign': sign, 'kd': kd, 'p': pwd},
+                )
+                if resp is None:
                     return FileDetail(LanZouCloud.NETWORK_ERROR, pwd=pwd, url=share_url)
-                link_info = link_info.json()
-                second_page = remove_notes(second_page.text)
-                # 提取文件信息
-                f_name = link_info['inf'].replace("*", "_")
-                f_size = re.search(r'大小.+?(\d[\d.,]+\s?[BKM]?)<', second_page)
-                f_size = f_size.group(1).replace(",", "") if f_size else '0 M'
-                f_time = re.search(r'class="n_file_infos">(.+?)</span>', second_page)
-                f_time = time_format(f_time.group(1)) if f_time else time_format('0 小时前')
-                f_desc = re.search(r'class="n_box_des">(.*?)</div>', second_page)
-                f_desc = f_desc.group(1) if f_desc else ''
-            else:  # 文件没有设置提取码时,文件信息都暴露在分享页面上
-                para = re.search(r'<iframe.*?src="(.+?)"', first_page).group(1)  # 提取下载页面 URL 的参数
-                # 文件名位置变化很多
-                f_name = re.search(r"<title>(.+?) - 蓝奏云</title>", first_page) or \
-                         re.search(r'<div class="filethetext".+?>([^<>]+?)</div>', first_page) or \
-                         re.search(r'<div style="font-size.+?>([^<>].+?)</div>', first_page) or \
-                         re.search(r"var filename = '(.+?)';", first_page) or \
-                         re.search(r'id="filenajax">(.+?)</div>', first_page) or \
-                         re.search(r'<div class="b"><span>([^<>]+?)</span></div>', first_page)
-                f_name = f_name.group(1).replace("*", "_") if f_name else "未匹配到文件名"
-                # 匹配文件时间，文件没有时间信息就视为今天，统一表示为 2020-01-01 格式
-                f_time = re.search(r'>(\d+\s?[秒天分小][钟时]?前|[昨前]天\s?[\d:]+?|\d+\s?天前|\d{4}-\d\d-\d\d)<', first_page)
-                f_time = time_format(f_time.group(1)) if f_time else time_format('0 小时前')
-                # 匹配文件大小
-                f_size = re.search(r'大小.+?(\d[\d.,]+\s?[BKM]?)<', first_page)
-                f_size = f_size.group(1).replace(",", "") if f_size else '0 M'
-                f_desc = re.search(r'文件描述.+?<br>\n?\s*(.*?)\s*</td>', first_page)
-                f_desc = f_desc.group(1) if f_desc else ''
-                first_page = self._get(self._host_url + para)
-                if not first_page:
-                    return FileDetail(LanZouCloud.NETWORK_ERROR, name=f_name, time=f_time, size=f_size, desc=f_desc,
+                try:
+                    link_info = resp.json()
+                except ValueError:
+                    link_info = None
+                if not isinstance(link_info, dict):
+                    return FileDetail(LanZouCloud.FAILED, name=f_name, size=f_size, time=f_time, desc=f_desc,
                                       pwd=pwd, url=share_url)
-                first_page = remove_notes(first_page.text)
-                # 一般情况 sign 的值就在 data 里，有时放在变量后面
-                sign = re.search(r"'sign':(.+?),", first_page).group(1)
-                if len(sign) < 20:  # 此时 sign 保存在变量里面, 变量名是 sign 匹配的字符
-                    sign = re.search(rf"var {sign}\s*=\s*'(.+?)';", first_page).group(1)
-                post_data = {'action': 'downprocess', 'sign': sign, 'ves': 1}
-                # 某些特殊情况 share_url 会出现 webpage 参数, post_data 需要更多参数
-                # https://github.com/zaxtyson/LanZouCloud-API/issues/74
-                # https://github.com/zaxtyson/LanZouCloud-API/issues/81
-                if "?webpage=" in share_url:
-                    ajax_data = re.search(r"var ajaxdata\s*=\s*'(.+?)';", first_page).group(1)
-                    web_sign = re.search(r"var a?websigna?\s*=\s*'(.+?)';", first_page).group(1)
-                    web_sign_key = re.search(r"var c?websignkeyc?\s*=\s*'(.+?)';", first_page).group(1)
-                    post_data = {'action': 'downprocess', 'signs': ajax_data, 'sign': sign, 'ves': 1,
-                                 'websign': web_sign, 'websignkey': web_sign_key}
-                link_info = self._post(self._host_url + '/ajaxm.php', post_data)
-                if not link_info:
-                    return FileDetail(LanZouCloud.NETWORK_ERROR, name=f_name, time=f_time, size=f_size, desc=f_desc,
+                if str(link_info.get('zt')) != '1':
+                    code = LanZouCloud.PASSWORD_ERROR if '密码' in str(link_info.get('inf', '')) else LanZouCloud.FAILED
+                    return FileDetail(code, name=f_name, size=f_size, time=f_time, desc=f_desc, pwd=pwd, url=share_url)
+                if link_info.get('inf'):
+                    f_name = self._safe_name(str(link_info['inf']).replace('*', '_').strip())
+                lanosso_match = re.search(r"var\s+lanosso\s*=\s*'([^']*)'", html)
+                down_param = (lanosso_match.group(1) if lanosso_match else '') + '&toolsdown'
+                fn_referer = share_url
+            else:  # 文件没有设置提取码
+                iframe_match = re.search(r'<iframe.*?src="(.+?)"', html)
+                if not iframe_match:
+                    return FileDetail(LanZouCloud.FAILED, name=f_name, size=f_size, time=f_time, desc=f_desc,
                                       pwd=pwd, url=share_url)
-                link_info = link_info.json()
-        except AttributeError as e:  # 正则匹配失败
-            logger.error(e)
-            return FileDetail(LanZouCloud.FAILED)
+                fn_url = self._host_url + iframe_match.group(1)
+                fn_page = self._request(fn_url, referer=referer)
+                if fn_page is None:
+                    return FileDetail(LanZouCloud.NETWORK_ERROR, name=f_name, size=f_size, time=f_time,
+                                      desc=f_desc, pwd=pwd, url=share_url)
+                fn_html = fn_page.text
+                sign_m = re.search(r"var\s+wp_sign\s*=\s*'([^']*)'", fn_html)
+                ajax_m = re.search(r"var\s+ajaxdata\s*=\s*'([^']*)'", fn_html)
+                kd_m = re.search(r'var\s+kdns\s*=\s*(\d+)', fn_html)
+                fid_m = re.search(r'/ajaxfiles\.php\?file=(\d+)', fn_html)
+                down_m = re.search(r"var\s+down_3\s*=\s*'([^']*)'", fn_html)
+                if not (sign_m and fid_m):
+                    return FileDetail(LanZouCloud.FAILED, name=f_name, size=f_size, time=f_time, desc=f_desc,
+                                      pwd=pwd, url=share_url)
+                ajaxdata = ajax_m.group(1) if ajax_m else ''
+                kd = kd_m.group(1) if kd_m else '1'
+                down_param = (down_m.group(1) if down_m else '&toolsdown') or '&toolsdown'
+                api = f'{self._host_url}/ajaxfiles.php?file={fid_m.group(1)}'
+                resp = self._request(
+                    api, method='post', referer=fn_url,
+                    data={
+                        'action': 'downprocess',
+                        'websignkey': ajaxdata,
+                        'signs': ajaxdata,
+                        'sign': sign_m.group(1),
+                        'websign': '',
+                        'kd': kd,
+                        'ves': 1,
+                    },
+                )
+                if resp is None:
+                    return FileDetail(LanZouCloud.NETWORK_ERROR, name=f_name, size=f_size, time=f_time,
+                                      desc=f_desc, pwd=pwd, url=share_url)
+                try:
+                    link_info = resp.json()
+                except ValueError:
+                    link_info = None
+                if not isinstance(link_info, dict):
+                    return FileDetail(LanZouCloud.FAILED, name=f_name, size=f_size, time=f_time, desc=f_desc,
+                                      pwd=pwd, url=share_url)
+                fn_referer = fn_url
+        except (ValueError, AttributeError, KeyError) as e:
+            logger.error(f'parse share page failed: {e}')
+            return FileDetail(LanZouCloud.FAILED, pwd=pwd, url=share_url)
 
-        # 这里开始获取文件直链
-        if link_info['zt'] != 1:  # 返回信息异常，无法获取直链
-            return FileDetail(LanZouCloud.FAILED, name=f_name, time=f_time, size=f_size, desc=f_desc, pwd=pwd,
-                              url=share_url)
-
-        fake_url = link_info['dom'] + '/file/' + link_info['url']  # 假直连，存在流量异常检测
-        download_page = self._get(fake_url, allow_redirects=False)
-        if not download_page:
-            return FileDetail(LanZouCloud.NETWORK_ERROR, name=f_name, time=f_time, size=f_size, desc=f_desc,
+        if str(link_info.get('zt')) != '1':
+            return FileDetail(LanZouCloud.FAILED, name=f_name, size=f_size, time=f_time, desc=f_desc,
                               pwd=pwd, url=share_url)
-        download_page.encoding = 'utf-8'
-        download_page_html = remove_notes(download_page.text)
-        if '网络异常' not in download_page_html:  # 没有遇到验证码
-            direct_url = download_page.headers['Location']  # 重定向后的真直链
-        else:  # 遇到验证码，验证后才能获取下载直链
-            try:
-                file_token = re.findall("'file':'(.+?)'", download_page_html)[0]
-                file_sign = re.findall("'sign':'(.+?)'", download_page_html)[0]
-                check_api = 'https://vip.d0.baidupan.com/file/ajax.php'
-                post_data = {'file': file_token, 'el': 2, 'sign': file_sign}
-                sleep(2)  # 这里必需等待2s, 否则直链返回 ?SignError
-                resp = self._post(check_api, post_data)
-                direct_url = resp.json()['url']
-                if not direct_url:
-                    return FileDetail(LanZouCloud.CAPTCHA_ERROR, name=f_name, time=f_time, size=f_size, desc=f_desc,
-                                      pwd=pwd, url=share_url)
-            except IndexError as e:
-                logger.error(e)
-                return FileDetail(LanZouCloud.FAILED)
 
-        f_type = f_name.split('.')[-1]
-        return FileDetail(LanZouCloud.SUCCESS,
-                          name=f_name, size=f_size, type=f_type, time=f_time,
-                          desc=f_desc, pwd=pwd, url=share_url, durl=direct_url)
+        direct_url, code = self._resolve_download_node(link_info, down_param, referer=fn_referer)
+        if not direct_url:
+            return FileDetail(code or LanZouCloud.CAPTCHA_ERROR, name=f_name, size=f_size, time=f_time,
+                              desc=f_desc, pwd=pwd, url=share_url)
+
+        f_name = self._safe_name(f_name)
+        f_type = f_name.split('.')[-1] if '.' in f_name else ''
+        return FileDetail(
+            LanZouCloud.SUCCESS,
+            name=f_name, size=f_size, type=f_type, time=f_time,
+            desc=f_desc, pwd=pwd, url=share_url, durl=direct_url,
+        )
 
     def get_file_info_by_id(self, file_id) -> FileDetail:
         """通过 id 获取文件信息"""
@@ -791,54 +903,59 @@ class LanZouCloud(object):
             self.delete(file_list.find_by_name(filename).id)
         logger.debug(f'Upload file_path:{file_path} to folder_id:{folder_id}')
 
+        mime = mimetypes.guess_type(filename)[0] or 'application/octet-stream'
         file = open(file_path, 'rb')
-        post_data = {
-            "task": "1",
-            "vie": "2",
-            "ve": "2",
-            "id": "WU_FILE_0",
-            "folder_id_bb_n": str(folder_id),
-            "name": filename,
-            "upload_file": (filename, file, 'application/octet-stream')
-        }
+        try:
+            post_data = {
+                "task": "1",
+                "vie": "2",
+                "ve": "2",
+                "id": "WU_FILE_0",
+                "name": filename,
+                "type": mime,
+                "lastModifiedDate": formatdate(os.path.getmtime(file_path), usegmt=True),
+                "folder_id_bb_n": str(folder_id),
+                "upload_file": (filename, file, mime)
+            }
 
-        post_data = MultipartEncoder(post_data)
-        tmp_header = self._headers.copy()
-        tmp_header['Content-Type'] = post_data.content_type
+            post_data = MultipartEncoder(post_data)
+            tmp_header = self._headers.copy()
+            tmp_header['Content-Type'] = post_data.content_type
 
-        # MultipartEncoderMonitor 每上传 8129 bytes数据调用一次回调函数，问题根源是 httplib 库
-        # issue : https://github.com/requests/toolbelt/issues/75
-        # 上传完成后，回调函数会被错误的多调用一次(强迫症受不了)。因此，下面重新封装了回调函数，修改了接受的参数，并阻断了多余的一次调用
-        self._upload_finished_flag = False  # 上传完成的标志
+            # MultipartEncoderMonitor 每上传 8129 bytes数据调用一次回调函数，问题根源是 httplib 库
+            # issue : https://github.com/requests/toolbelt/issues/75
+            # 上传完成后，回调函数会被错误的多调用一次(强迫症受不了)。因此，下面重新封装了回调函数，修改了接受的参数，并阻断了多余的一次调用
+            self._upload_finished_flag = False  # 上传完成的标志
 
-        def _call_back(read_monitor):
-            if callback is not None:
-                if not self._upload_finished_flag:
-                    callback(filename, read_monitor.len, read_monitor.bytes_read)
-                if read_monitor.len == read_monitor.bytes_read:
-                    self._upload_finished_flag = True
+            def _call_back(read_monitor):
+                if callback is not None:
+                    if not self._upload_finished_flag:
+                        callback(filename, read_monitor.len, read_monitor.bytes_read)
+                    if read_monitor.len == read_monitor.bytes_read:
+                        self._upload_finished_flag = True
 
-        monitor = MultipartEncoderMonitor(post_data, _call_back)
-        result = self._post('https://pc.woozooo.com/fileup.php', data=monitor, headers=tmp_header, timeout=3600)
-        if not result:  # 网络异常
+            monitor = MultipartEncoderMonitor(post_data, _call_back)
+            result = self._post(self._upload_url, data=monitor, headers=tmp_header, timeout=3600)
+            if not result:  # 网络异常
+                return LanZouCloud.NETWORK_ERROR
+            try:
+                result = result.json()
+            except ValueError:
+                logger.debug('Upload failed: non-json response')
+                return LanZouCloud.FAILED
+            if not isinstance(result, dict) or str(result.get("zt")) != "1":
+                logger.debug(f'Upload failed: result={result}')
+                return LanZouCloud.FAILED  # 上传失败
+
+            if uploaded_handler is not None:
+                file_id = int(result["text"][0]["id"])
+                uploaded_handler(file_id, is_file=True)  # 对已经上传的文件再进一步处理
+
+            return LanZouCloud.SUCCESS
+        finally:
             file.close()
-            return LanZouCloud.NETWORK_ERROR
-        else:
-            result = result.json()
-        if result["zt"] != 1:
-            logger.debug(f'Upload failed: result={result}')
-            file.close()
-            return LanZouCloud.FAILED  # 上传失败
-
-        if uploaded_handler is not None:
-            file_id = int(result["text"][0]["id"])
-            uploaded_handler(file_id, is_file=True)  # 对已经上传的文件再进一步处理
-
-        if need_delete:
-            os.remove(file_path)
-
-        file.close()
-        return LanZouCloud.SUCCESS
+            if need_delete and os.path.exists(file_path):
+                os.remove(file_path)
 
     def _upload_big_file(self, file_path, dir_id, *, callback=None, uploaded_handler=None):
         """上传大文件, 且使得回调函数只显示一个文件"""
@@ -1080,7 +1197,7 @@ class LanZouCloud(object):
 
             # 大文件的记录文件也可以反序列化出 name,但是没有 padding 字段
             if file_info is not None and 'padding' in file_info:
-                real_name = file_info['name']  # 解除伪装的真实文件名
+                real_name = self._safe_name(str(file_info['name']))  # 解除伪装的真实文件名
                 logger.debug(f"Find meta info: real_name={real_name}")
                 real_path = save_path + os.sep + real_name
                 # 如果存在同名文件且设置了 overwrite, 删掉原文件
